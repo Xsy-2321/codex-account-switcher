@@ -1,0 +1,20 @@
+# This program stores login data beside its executable. Keep new files
+# private by default, including data/, auth.json, backups and build output.
+/*
+!/.gitignore
+!/README.md
+!/go.mod
+!/go.sum
+!/icon.ico
+!/accounts.go
+!/core.go
+!/main_windows.go
+!/platform_windows.go
+!/tray_windows.go
+!/accounts_test.go
+!/core_test.go
+!/licenses/
+/licenses/*
+!/licenses/claude-account-switcher-APACHE-2.0.txt
+!/licenses/golang-x-sys-BSD.txt
+!/licenses/systray-APACHE-2.0.txt
