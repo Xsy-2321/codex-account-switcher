@@ -369,7 +369,7 @@ func TestShutdownReportsPersistentBackend(t *testing.T) {
 }
 
 // Opt-in diagnostic: read process metadata and non-secret auth-store settings
-// only. It never opens auth.json, signals windows, or starts an account switch.
+// only. It never reads login contents, signals windows, or switches accounts.
 func TestLiveReadOnlyPreflight(t *testing.T) {
 	if os.Getenv("CODEX_SWITCHER_LIVE_READONLY") != "1" {
 		t.Skip("requires explicit read-only opt-in")

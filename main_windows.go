@@ -3,9 +3,9 @@ package main
 import (
 	_ "embed"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 
 	"fyne.io/systray"
@@ -113,14 +113,32 @@ func operate(m manager, label string, action func() (string, error), refresh fun
 		warn("无法完整检查 Codex 进程，已停止操作。\n\n" + err.Error())
 		return
 	}
+	if err := before.preflight(); err != nil {
+		warn(err.Error())
+		return
+	}
 	if err := validateAuthMode(m.workHome, before.codexExe); err != nil {
 		warn(err.Error())
 		return
 	}
-	text := fmt.Sprintf("将执行：%s。\n\n这会请求关闭正在运行的 Codex，未完成的任务可能中断；其他仍在运行的 Codex 命令行任务会阻止切换。\n\n切换期间请不要打开 Codex。登录数据只保存在本机，并由当前 Windows 用户加密。\n\n继续吗？", label)
-	if !confirm(text) {
+	if !confirm(before.confirmation(label)) {
 		return
 	}
+	// The confirmation dialog can stay open indefinitely.
+	fresh, err := inspectWithShortRetry()
+	if err != nil {
+		warn(err.Error())
+		return
+	}
+	if err := fresh.preflight(); err != nil {
+		warn(err.Error())
+		return
+	}
+	if !slices.Equal(before.targets, fresh.targets) {
+		warn("主桌面端在确认期间发生变化，未关闭任何窗口，请重新选择账号。")
+		return
+	}
+	before = fresh
 	wasOpen := len(before.desktop) > 0
 	if err := quiesce(before); err != nil {
 		warn(err.Error() + "\n\n没有更改登录数据。")
@@ -134,7 +152,7 @@ func operate(m manager, label string, action func() (string, error), refresh fun
 	// Recheck immediately before touching credentials; do not continue when
 	// another process was started during shutdown.
 	current, err := inspectWithShortRetry()
-	if err != nil || len(current.desktop) != 0 || len(current.backend) != 0 {
+	if err != nil || !current.idle() {
 		message := "Codex 又被打开或进程状态无法确认；没有更改登录数据。"
 		if err != nil {
 			message += "\n\n" + err.Error()

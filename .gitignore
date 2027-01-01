@@ -10,6 +10,9 @@
 !/core.go
 !/main_windows.go
 !/platform_windows.go
+!/home_windows.go
+!/instances_windows.go
+!/instances_windows_test.go
 !/tray_windows.go
 !/accounts_test.go
 !/core_test.go

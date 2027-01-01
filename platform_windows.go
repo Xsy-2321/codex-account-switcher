@@ -45,6 +45,9 @@ func (dpapiProtector) Unprotect(input []byte) ([]byte, error) {
 }
 
 type processSnapshot struct {
+	targets    []processStamp
+	isolated   []uint32
+	conflicts  []processIdentity
 	desktop    []uint32
 	backend    []uint32
 	unknown    bool
@@ -57,29 +60,35 @@ type processIdentity struct {
 	pid  uint32
 }
 
-func processPath(pid uint32) (string, error) {
+func processPath(pid uint32) (string, int64, error) {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	defer windows.CloseHandle(h)
 	buf := make([]uint16, windows.MAX_LONG_PATH)
 	n := uint32(len(buf))
 	if err := windows.QueryFullProcessImageName(h, 0, &buf[0], &n); err != nil {
-		return "", err
+		return "", 0, err
 	}
-	return windows.UTF16ToString(buf[:n]), nil
+	return windows.UTF16ToString(buf[:n]), startTime(h), nil
 }
 
 func isCodexDesktop(path string) bool {
 	p := strings.ToLower(filepath.Clean(path))
-	return strings.Contains(p, `\windowsapps\openai.codex_`) || strings.Contains(p, `\codex-profile-launcher\profile-runtime\`)
+	return packaged(p) || strings.Contains(p, `\codex-profile-launcher\profile-runtime\`)
 }
 
 // Never guess when a matching process cannot be inspected. The tool must not
 // replace credentials while another Codex process may still refresh them.
 func inspectProcesses() (processSnapshot, error) {
 	var out processSnapshot
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return out, err
+	}
+	workHome := filepath.Join(home, ".codex")
+	var processes []instanceProcess
 	h, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return out, errors.New("无法检查正在运行的程序")
@@ -92,24 +101,27 @@ func inspectProcesses() (processSnapshot, error) {
 		if name != "chatgpt.exe" && name != "codex.exe" {
 			continue
 		}
-		path, pathErr := processPath(e.ProcessID)
-		if pathErr != nil || path == "" {
-			out.unknown = true
-			out.unreadable = append(out.unreadable, processIdentity{name: name, pid: e.ProcessID})
+		path, started, pathErr := processPath(e.ProcessID)
+		if pathErr != nil || path == "" || started == 0 || !strings.EqualFold(filepath.Base(path), name) {
+			out.incomplete(name, e.ProcessID)
 			continue
 		}
-		if name == "chatgpt.exe" && isCodexDesktop(path) {
-			out.desktop = append(out.desktop, e.ProcessID)
-		} else if name == "codex.exe" {
-			out.backend = append(out.backend, e.ProcessID)
-			if strings.Contains(strings.ToLower(path), `\windowsapps\openai.codex_`) {
-				out.codexExe = path
-			}
+		desktop := name == "chatgpt.exe"
+		if desktop && !bundledDesktop(path) {
+			continue
 		}
+		processes = append(processes, instanceProcess{e.ProcessID, e.ParentProcessID, path, started, desktop})
 	}
 	if !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
 		return out, errors.New("程序进程列表不完整")
 	}
+	out.classify(processes, func(p instanceProcess) loginScope {
+		other, ok := processHome(p.pid, p.started)
+		if !ok {
+			return uncertain
+		}
+		return compareHomes(workHome, other)
+	})
 	return out, nil
 }
 
@@ -130,7 +142,7 @@ func inspectionError(snapshot processSnapshot, scanErr error) error {
 		}
 		details = append(details, fmt.Sprintf("%s (PID %d)", process.name, process.pid))
 	}
-	return fmt.Errorf("无法读取进程 %s，无法确认 Codex 已完全退出；请退出相关程序后重试", strings.Join(details, "、"))
+	return fmt.Errorf("无法确认以下进程的登录目录或运行状态：%s。请退出相关程序后重试", strings.Join(details, "、"))
 }
 
 func inspectWithRetry(inspect func() (processSnapshot, error), wait func(), attempts int) (processSnapshot, error) {
@@ -138,7 +150,9 @@ func inspectWithRetry(inspect func() (processSnapshot, error), wait func(), atte
 	lastErr := errors.New("no scan")
 	for i := 0; i < attempts; i++ {
 		last, lastErr = inspect()
-		if lastErr == nil && !last.unknown {
+		// A short-lived CLI can finish while we inspect it. Return the last
+		// complete inventory even on a persistent conflict for recovery logic.
+		if lastErr == nil && !last.unknown && (len(last.conflicts) == 0 || i+1 == attempts) {
 			return last, nil
 		}
 		if i+1 < attempts {
@@ -171,10 +185,23 @@ func confirm(body string) bool { return messageBox("Codex 账号切换器", body
 
 // Deliver only the normal end-session signal to known Codex desktop windows.
 // No forced termination or process-tree kill is performed.
-func requestDesktopExit(pids []uint32) error {
-	set := make(map[uint32]bool, len(pids))
-	for _, pid := range pids {
-		set[pid] = true
+func requestDesktopExit(targets []processStamp) error {
+	// Keep handles open through window enumeration so a recycled PID
+	// cannot receive a close request intended for an earlier process.
+	set := make(map[uint32]bool, len(targets))
+	for _, target := range targets {
+		h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, target.pid)
+		if err != nil {
+			return err
+		}
+		defer windows.CloseHandle(h)
+		if startTime(h) != target.started {
+			return errors.New("桌面进程已更换")
+		}
+		set[target.pid] = true
+	}
+	if len(set) == 0 {
+		return nil
 	}
 	callback := windows.NewCallback(func(hwnd windows.HWND, _ uintptr) uintptr {
 		var pid uint32
@@ -187,11 +214,11 @@ func requestDesktopExit(pids []uint32) error {
 	return windows.EnumWindows(callback, nil)
 }
 
-// Ask the desktop to finish, then refuse to touch login files if any Codex
-// process remains. Running CLI/IDE sessions are never forcefully terminated.
+// Ask the desktop to finish, then refuse to touch login files if a shared or
+// unidentified process remains. Running CLI/IDE sessions are never forcefully terminated.
 func quiesceWith(before processSnapshot, request func([]uint32) error, inspect func() (processSnapshot, error), wait func(), attempts int) error {
-	if before.unknown {
-		return errors.New("有无法识别的 Codex/ChatGPT 进程，无法安全切换")
+	if err := before.preflight(); err != nil {
+		return err
 	}
 	if err := request(before.desktop); err != nil {
 		return errors.New("无法请求 Codex 桌面程序退出")
@@ -200,7 +227,7 @@ func quiesceWith(before processSnapshot, request func([]uint32) error, inspect f
 	lastErr := errors.New("no scan")
 	for i := 0; i < attempts; i++ {
 		now, lastErr = inspect()
-		if lastErr == nil && !now.unknown && len(now.desktop) == 0 && len(now.backend) == 0 {
+		if lastErr == nil && now.idle() {
 			return nil
 		}
 		if i+1 < attempts {
@@ -209,6 +236,9 @@ func quiesceWith(before processSnapshot, request func([]uint32) error, inspect f
 	}
 	if lastErr != nil || now.unknown {
 		return inspectionError(now, lastErr)
+	}
+	if len(now.conflicts) > 0 && len(now.backend) == 0 && len(now.desktop) == 0 {
+		return fmt.Errorf("仍有其他实例可能使用主登录目录（PID %d），请退出后重试", now.conflicts[0].pid)
 	}
 	var details []string
 	for _, pid := range now.desktop {
@@ -227,7 +257,7 @@ func quiesceWith(before processSnapshot, request func([]uint32) error, inspect f
 }
 
 func quiesce(before processSnapshot) error {
-	return quiesceWith(before, requestDesktopExit, inspectProcesses, func() { time.Sleep(250 * time.Millisecond) }, 80)
+	return quiesceWith(before, func([]uint32) error { return requestDesktopExit(before.targets) }, inspectProcesses, func() { time.Sleep(250 * time.Millisecond) }, 80)
 }
 
 func startDesktop() error {
